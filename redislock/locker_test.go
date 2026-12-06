@@ -201,6 +201,9 @@ func TestLockRetry(t *testing.T) {
 	client, mr := newTestClient(t)
 
 	lk1 := redislock.New(client, redislock.WithWatchDog(false))
+	// 重试窗口与主侧解锁时点需在结构上错开，不依赖重试抖动运气：
+	// 单次重试等待为 [50,150)ms 抖动，5 次重试的末次尝试时点最小为
+	// 5×50ms=250ms，必然越过下方 150ms 的解锁时点（裕度 100ms）
 	lk2 := redislock.New(client, redislock.WithRetry(5, 100*time.Millisecond), redislock.WithWatchDog(false))
 
 	ctx := context.Background()
@@ -216,8 +219,9 @@ func TestLockRetry(t *testing.T) {
 		gotLock <- lk2.Lock(ctx, key)
 	}()
 
-	// 短暂等待后释放 lk1
-	time.Sleep(300 * time.Millisecond)
+	// 150ms 解锁：抢锁侧前两次尝试（t≈0 与 [50,150)ms）必然在此之前失败，
+	// 保证重试路径被真实走到；重试窗口最小终点 250ms 必然在此之后
+	time.Sleep(150 * time.Millisecond)
 	_ = lk1.UnLock(ctx, key)
 
 	// lk2 应该能通过重试获取锁
@@ -474,7 +478,7 @@ func TestPartialUnlockWatchdogContinues(t *testing.T) {
 	require.Nil(t, err)
 }
 
-func TestLockRetryOnRedisError(t *testing.T) {
+func TestLockRetryWaitsForUnlock(t *testing.T) {
 	mr := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 
@@ -484,13 +488,13 @@ func TestLockRetryOnRedisError(t *testing.T) {
 	)
 
 	ctx := context.Background()
-	key := lockhelper.Key("test", "retry-redis-error")
+	key := lockhelper.Key("test", "retry-wait-unlock")
 
 	// 先加锁
 	err := lk.Lock(ctx, key)
 	require.Nil(t, err)
 
-	// 在另一个 goroutine 中尝试获取锁，期间模拟 Redis 故障
+	// 在另一个 goroutine 中重试获取被占用的锁，等待持有方解锁后成功
 	gotResult := make(chan error, 1)
 	go func() {
 		lk2 := redislock.New(client,
@@ -2056,6 +2060,25 @@ func (h *recordingSlogHandler) hasWarnContaining(substr string) bool {
 	return false
 }
 
+// warnReasonsContaining 返回 message 包含 substr 的 Warn 级别记录的 reason 属性值
+func (h *recordingSlogHandler) warnReasonsContaining(substr string) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var reasons []string
+	for _, r := range h.records {
+		if r.Level != slog.LevelWarn || !strings.Contains(r.Message, substr) {
+			continue
+		}
+		r.Attrs(func(a slog.Attr) bool {
+			if a.Key == locker.AttrReasonStr {
+				reasons = append(reasons, a.Value.String())
+			}
+			return true
+		})
+	}
+	return reasons
+}
+
 func TestUnlockReportsRenewFailure(t *testing.T) {
 	mr := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
@@ -2090,4 +2113,46 @@ func TestUnlockReportsRenewFailure(t *testing.T) {
 
 	assert.True(t, handler.hasWarnContaining("renew"),
 		"should emit a warning when renew fails on partial unlock without watchdog")
+}
+
+func TestUnlockReportsRenewFailureOnRedisError(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+
+	lk := redislock.New(client,
+		redislock.WithTimeout(3*time.Second),
+		redislock.WithWatchDog(false), // 无看门狗时部分解锁走主动续期路径
+	)
+
+	ctx := context.Background()
+	key := lockhelper.Key("test", "renew-failure-redis-error")
+
+	err := lk.Lock(ctx, key)
+	require.Nil(t, err)
+
+	// 重入使 localCnt=2，部分解锁时触发主动续期
+	err = lk.Lock(ctx, key)
+	require.Nil(t, err)
+
+	// 注入续期错误：关闭 miniredis 模拟连接故障，renewScript.Run 返回 err
+	mr.Close()
+
+	// 捕获 slog 告警信号
+	handler := &recordingSlogHandler{}
+	orig := slog.Default()
+	slog.SetDefault(slog.New(handler))
+	defer slog.SetDefault(orig)
+
+	err = lk.UnLock(ctx, key)
+	// 锁语义不变：续期失败不影响 UnLock 返回值
+	assert.Nil(t, err)
+
+	assert.True(t, handler.hasWarnContaining("renew"),
+		"should emit a warning when renew errors on partial unlock without watchdog")
+
+	// err 路径的 reason 应携带真实错误文本，而非脚本返回 0 的形态
+	reasons := handler.warnReasonsContaining("renew")
+	require.NotEmpty(t, reasons)
+	assert.NotEqual(t, "renew returned 0", reasons[0],
+		"reason should carry the redis error on the err path")
 }
