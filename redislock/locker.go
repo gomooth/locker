@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	mrand "math/rand/v2"
 	"sync"
 	"sync/atomic"
@@ -438,9 +439,23 @@ func (d *distributedRedisLock) UnLock(ctx context.Context, key string) error {
 	if entry.localCnt > 1 {
 		entry.localCnt--
 		d.mu.Unlock()
-		// 无看门狗时主动续期，防止 TTL 过期后本地仍认为持有锁
+		// 无看门狗时主动续期，防止 TTL 过期后本地仍认为持有锁。
+		// 续期失败仅输出告警信号：不改变返回值、不重试、不 panic（锁语义零变化）。
+		// 仓内无 logger 注入形态，故采用标准库 slog 默认 logger；
+		// 属性键复用 observability 的 lock.key/lock.owner/lock.reason 约定。
 		if !d.watchDog {
-			renewScript.Run(ctx, d.client, []string{wrappedKey}, d.owner, int(d.timeout.Milliseconds()))
+			result, err := renewScript.Run(ctx, d.client, []string{wrappedKey}, d.owner, int(d.timeout.Milliseconds())).Result()
+			if n, _ := result.(int64); err != nil || n == 0 {
+				reason := "renew returned 0"
+				if err != nil {
+					reason = err.Error()
+				}
+				slog.Warn("redislock: renew failed on partial unlock",
+					slog.String(locker.AttrKeyStr, key),
+					slog.String(locker.AttrOwnerStr, d.owner),
+					slog.String(locker.AttrReasonStr, reason),
+				)
+			}
 		}
 		if d.metrics != nil {
 			d.metrics.IncrementCounter(locker.MetricRelease, locker.AttrKey(key), locker.AttrOwner(d.owner))

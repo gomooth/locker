@@ -2,6 +2,8 @@ package redislock_test
 
 import (
 	"context"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -492,14 +494,18 @@ func TestLockRetryOnRedisError(t *testing.T) {
 	gotResult := make(chan error, 1)
 	go func() {
 		lk2 := redislock.New(client,
-			redislock.WithRetry(3, 100*time.Millisecond),
+			// 重试窗口与主侧解锁时点需在结构上错开，不依赖重试抖动运气：
+			// 单次重试等待为 [50,150)ms 抖动，5 次重试的末次尝试时点最小为
+			// 5×50ms=250ms，必然越过下方 150ms 的解锁时点（裕度 100ms）
+			redislock.WithRetry(5, 100*time.Millisecond),
 			redislock.WithWatchDog(false),
 		)
 		gotResult <- lk2.Lock(ctx, key)
 	}()
 
-	// 短暂等待后释放锁
-	time.Sleep(200 * time.Millisecond)
+	// 150ms 解锁：抢锁侧前两次尝试（t≈0 与 [50,150)ms）必然在此之前失败，
+	// 保证重试路径被真实走到；重试窗口最小终点 250ms 必然在此之后
+	time.Sleep(150 * time.Millisecond)
 	_ = lk.UnLock(ctx, key)
 
 	// 应该能通过重试获取锁
@@ -2016,4 +2022,72 @@ func TestUnlockStolenLockReturnsErrNotLockOwner(t *testing.T) {
 	// lk2 仍可正常解锁
 	err = lk2.UnLock(ctx, key)
 	assert.Nil(t, err)
+}
+
+// --- 部分解锁续期失败告警测试 ---
+
+// recordingSlogHandler 捕获 slog 记录，用于断言告警信号
+type recordingSlogHandler struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (h *recordingSlogHandler) Enabled(_ context.Context, _ slog.Level) bool { return true }
+
+func (h *recordingSlogHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.records = append(h.records, r)
+	return nil
+}
+
+func (h *recordingSlogHandler) WithAttrs(attrs []slog.Attr) slog.Handler { return h }
+func (h *recordingSlogHandler) WithGroup(name string) slog.Handler       { return h }
+
+// hasWarnContaining 判断是否存在 message 包含 substr 的 Warn 级别记录
+func (h *recordingSlogHandler) hasWarnContaining(substr string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, r := range h.records {
+		if r.Level == slog.LevelWarn && strings.Contains(r.Message, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestUnlockReportsRenewFailure(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+
+	lk := redislock.New(client,
+		redislock.WithTimeout(3*time.Second),
+		redislock.WithWatchDog(false), // 无看门狗时部分解锁走主动续期路径
+	)
+
+	ctx := context.Background()
+	key := lockhelper.Key("test", "renew-failure-warn")
+
+	err := lk.Lock(ctx, key)
+	require.Nil(t, err)
+
+	// 重入使 localCnt=2，部分解锁时触发主动续期
+	err = lk.Lock(ctx, key)
+	require.Nil(t, err)
+
+	// 注入续期失败：删除 Redis key，renewScript 将返回 0（key 不存在）
+	mr.Del("lock:" + key)
+
+	// 捕获 slog 告警信号
+	handler := &recordingSlogHandler{}
+	orig := slog.Default()
+	slog.SetDefault(slog.New(handler))
+	defer slog.SetDefault(orig)
+
+	err = lk.UnLock(ctx, key)
+	// 锁语义不变：续期失败不影响 UnLock 返回值
+	assert.Nil(t, err)
+
+	assert.True(t, handler.hasWarnContaining("renew"),
+		"should emit a warning when renew fails on partial unlock without watchdog")
 }
